@@ -8,6 +8,32 @@
 
 #include "fast_div_mod.h"
 
+// Decode-96 Wave-1 optimization switches (all default-enabled; individually toggleable via -D for ablation)
+#ifndef FLASH_MLA_OPT_FIX_EXTRA_KV_SCHED
+#define FLASH_MLA_OPT_FIX_EXTRA_KV_SCHED 1
+#endif
+#ifndef FLASH_MLA_OPT_FIX_DECODE_POS_PREFETCH
+#define FLASH_MLA_OPT_FIX_DECODE_POS_PREFETCH 1
+#endif
+#ifndef FLASH_MLA_OPT_L2_CACHE_HINTS
+#define FLASH_MLA_OPT_L2_CACHE_HINTS 1
+#endif
+#ifndef FLASH_MLA_OPT_SF_TRANSPOSE_2D
+#define FLASH_MLA_OPT_SF_TRANSPOSE_2D 1
+#endif
+#ifndef FLASH_MLA_OPT_MIN_BLOCKS_FIX
+#define FLASH_MLA_OPT_MIN_BLOCKS_FIX 1
+#endif
+#ifndef FLASH_MLA_OPT_LAZY_CLEAR_KV
+#define FLASH_MLA_OPT_LAZY_CLEAR_KV 1
+#endif
+#ifndef FLASH_MLA_OPT_POW2_PAGE_BLOCK
+#define FLASH_MLA_OPT_POW2_PAGE_BLOCK 1
+#endif
+#ifndef FLASH_MLA_OPT_LOCAL_DCCI
+#define FLASH_MLA_OPT_LOCAL_DCCI 1
+#endif
+
 static constexpr uint32_t NUM_UINT8_IN_VEC = 256 / sizeof(uint8_t);
 static constexpr uint32_t NUM_BF16_IN_VEC = 256 / sizeof(bf16);
 static constexpr uint32_t NUM_FLOAT_IN_VEC = 256 / sizeof(float);
@@ -142,8 +168,8 @@ struct UnifiedBufferMemoryPlan {
     // All gathers for the previous address group are issued before process_kv_index_vf
     // can replace it, so one address buffer is sufficient.
     // Softmax consumes smaller_indices/larger_indices later and needs multiple index buffers.
-    int64_t global_kv_ptr_offset[INDEX_BLOCK_SIZE / 2];
-    int64_t src_stride_in_gather2[INDEX_BLOCK_SIZE / 2];
+    alignas(64) int64_t global_kv_ptr_offset[INDEX_BLOCK_SIZE / 2];
+    alignas(64) int64_t src_stride_in_gather2[INDEX_BLOCK_SIZE / 2];
     uint32_t smaller_indices[NUM_INDEX_BUFS][INDEX_BLOCK_SIZE / 2];
     uint32_t larger_indices[NUM_INDEX_BUFS][INDEX_BLOCK_SIZE / 2];
     static_assert((INDEX_BLOCK_SIZE/2) % 8 == 0);
@@ -262,7 +288,8 @@ struct InterCoreFlags {
 };
 
 template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
-static __simd_vf__ void process_kv_index_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t index_buf_idx, uint32_t s_kv, uint32_t stride_kv_block, int valid_len, uint32_t page_block_size, FastDivMod page_block_size_fast_div_mod);
+static __simd_vf__ void process_kv_index_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t index_buf_idx, uint32_t s_kv, uint32_t stride_kv_block, int valid_len, uint32_t page_block_size, FastDivMod page_block_size_fast_div_mod, uint32_t page_block_size_log2);
+template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
 static __simd_vf__ void clear_kv_buf_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
 static __simd_vf__ void kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
 template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
@@ -283,6 +310,8 @@ static __simd_vf__ void get_final_output_vf_with_cast_and_rope_stage2(__ubuf__ U
 struct AuxParams {
     FastDivMod page_block_size_fast_div_mod;
     FastDivMod extra_page_block_size_fast_div_mod;
+    uint32_t page_block_size_log2;        // Non-zero iff page_block_size is a power of 2 (>1)
+    uint32_t extra_page_block_size_log2;  // Non-zero iff extra_page_block_size is a power of 2 (>1)
 };
 
 static __aicore__ void sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params);

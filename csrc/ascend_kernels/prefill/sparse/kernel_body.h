@@ -89,16 +89,20 @@ template<ModelType CACHE_MODEL_TYPE>
 __simd_vf__ void Kernel<CONFIG>::process_kv_index_vf(
     __ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t index_buf_idx,
     uint32_t s_kv, uint32_t stride_kv_block, int32_t valid_len, // Use `int32_t` dtype for `valid_len` because we're going to subtract its
-    uint32_t page_block_size, FastDivMod page_block_size_fast_div_mod
+    uint32_t page_block_size, FastDivMod page_block_size_fast_div_mod, uint32_t page_block_size_log2
 ) {
     using CacheFormat = KVCacheFormat<CACHE_MODEL_TYPE>;
     vector_bool full_mask = asc_create_mask_b32(PAT_ALL);
     vector_int32_t full_stride_vec;
     [[maybe_unused]] vector_int32_t full_stride_kv_block_vec, full_zeros_vec, full_0xffffffff_vec;
     [[maybe_unused]] vector_uint32_t full_block_size_fastdivmod_multiplier_vec;
+    [[maybe_unused]] vector_uint32_t full_page_block_mask_vec;
     if constexpr (IS_DECODE) {
         asc_duplicate_scalar(full_stride_kv_block_vec, stride_kv_block);
         asc_duplicate_scalar(full_block_size_fastdivmod_multiplier_vec, page_block_size_fast_div_mod.multiplier);
+#if FLASH_MLA_OPT_POW2_PAGE_BLOCK
+        asc_duplicate_scalar(full_page_block_mask_vec, page_block_size - 1u);
+#endif
         asc_duplicate_scalar(full_zeros_vec, 0);
         asc_duplicate_scalar(full_0xffffffff_vec, 0xffffffff);
     } else {
@@ -195,8 +199,18 @@ __simd_vf__ void Kernel<CONFIG>::process_kv_index_vf(
                 }
             vector_uint32_t block_idx_smaller, offset_in_block_smaller;
             vector_uint32_t block_idx_larger, offset_in_block_larger;
-            GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK(block_idx_smaller, offset_in_block_smaller, cur_indices_smaller);
-            GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK(block_idx_larger, offset_in_block_larger, cur_indices_larger);
+#if FLASH_MLA_OPT_POW2_PAGE_BLOCK
+            if (page_block_size_log2 != 0u) {
+                asc_shiftright_scalar(block_idx_smaller, cur_indices_smaller, page_block_size_log2, full_mask);
+                asc_and(offset_in_block_smaller, cur_indices_smaller, full_page_block_mask_vec, full_mask);
+                asc_shiftright_scalar(block_idx_larger, cur_indices_larger, page_block_size_log2, full_mask);
+                asc_and(offset_in_block_larger, cur_indices_larger, full_page_block_mask_vec, full_mask);
+            } else
+#endif
+            {
+                GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK(block_idx_smaller, offset_in_block_smaller, cur_indices_smaller);
+                GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK(block_idx_larger, offset_in_block_larger, cur_indices_larger);
+            }
             #undef GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK
 
             // global_kv_ptr_offset = block_idx_smaller * stride_kv_block + offset_in_block_smaller * CacheFormat::BYTES_PER_TOKEN
@@ -251,11 +265,27 @@ __simd_vf__ void Kernel<CONFIG>::process_kv_index_vf(
 
 
 template<Config CONFIG>
+template<ModelType CACHE_MODEL_TYPE>
 __simd_vf__ void Kernel<CONFIG>::clear_kv_buf_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
     auto full_mask = asc_create_mask_b16(PAT_ALL);
     // No matter what `gathered_kv_t` is, we view the array as `bfloat16` to simplify code
     vector_bf16 zeros_vec;
     asc_duplicate_scalar(zeros_vec, bfloat16_t(0.0f), full_mask);
+#if FLASH_MLA_OPT_LAZY_CLEAR_KV
+    if constexpr (IS_DECODE && CACHE_MODEL_TYPE == ModelType::V41_FP4) {
+        static_assert(HAVE_FP4);
+        __ubuf__ bf16* fp4_ptr = (__ubuf__ bf16*)ub_buf.gathered_kv_fp4[kv_buf_idx][0];
+        #pragma unroll 1
+        for (uint16_t i = 0; i < sizeof(ub_buf.gathered_kv_fp4[kv_buf_idx]) / 256; ++i)
+            asc_storealign_postupdate(fp4_ptr, zeros_vec, NUM_BF16_IN_VEC, full_mask);
+    } else {
+        __ubuf__ bf16* cur_ptr = (__ubuf__ bf16*)ub_buf.gathered_kv[kv_buf_idx][0];
+        #pragma unroll 1
+        for (uint16_t i = 0; i < sizeof(ub_buf.gathered_kv[kv_buf_idx]) / 256; ++i) {
+            asc_storealign_postupdate(cur_ptr, zeros_vec, NUM_BF16_IN_VEC, full_mask);
+        }
+    }
+#else
     __ubuf__ bf16* cur_ptr = (__ubuf__ bf16*)ub_buf.gathered_kv[kv_buf_idx][0];
     #pragma unroll 1
     for (uint16_t i = 0; i < sizeof(ub_buf.gathered_kv[kv_buf_idx]) / 256; ++i) {
@@ -267,7 +297,7 @@ __simd_vf__ void Kernel<CONFIG>::clear_kv_buf_vf(__ubuf__ UnifiedBufferMemoryPla
         for (uint16_t i = 0; i < sizeof(ub_buf.gathered_kv_fp4[kv_buf_idx]) / 256; ++i)
             asc_storealign_postupdate(fp4_ptr, zeros_vec, NUM_BF16_IN_VEC, full_mask);
     }
-
+#endif
 }
 
 
@@ -1240,15 +1270,25 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         uint32_t topk_length = params.topk;
         if (params.topk_length != nullptr)
             topk_length = (uint32_t)min(max(params.topk_length[s_q_idx], 0), (int)params.topk);
-        uint32_t num_topk_blocks = max((topk_length + B_TOPK - 1) / B_TOPK, 2u);    // Each q token must have at least 2 blocks, since we may enable partial copy out
-        uint32_t extra_topk_length, num_orig_topk_blocks;
+        uint32_t num_topk_blocks = (topk_length + B_TOPK - 1) / B_TOPK;
+        uint32_t extra_topk_length = 0u, num_orig_topk_blocks = 0u;
         if constexpr (IS_DECODE) {
             extra_topk_length = params.extra_topk;
             if (params.extra_topk_length != nullptr)
                 extra_topk_length = (uint32_t)min(max(params.extra_topk_length[s_q_idx], 0), (int)params.extra_topk);
             uint32_t num_extra_topk_blocks = (extra_topk_length + B_TOPK - 1) / B_TOPK;
+#if FLASH_MLA_OPT_MIN_BLOCKS_FIX
+            // Each q token only needs total blocks >= 2 for partial copy-out; avoid padding orig KV when extra KV already provides enough blocks
+            if (num_topk_blocks + num_extra_topk_blocks < 2u) {
+                num_topk_blocks = 2u - num_extra_topk_blocks;
+            }
+#else
+            num_topk_blocks = max(num_topk_blocks, 2u);
+#endif
             num_orig_topk_blocks = num_topk_blocks;
             num_topk_blocks += num_extra_topk_blocks;
+        } else {
+            num_topk_blocks = max(num_topk_blocks, 2u);    // Each q token must have at least 2 blocks, since we may enable partial copy out
         }
         return {job_idx, s_q_idx, num_topk_blocks, topk_length, num_orig_topk_blocks, extra_topk_length};
     };
@@ -1350,11 +1390,18 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             }
         };
 
+        static constexpr bool WAVE2_C3C_EAGER_CLEAR = IS_DECODE && H_Q == 64 && INDEX_BLOCK_SIZE == 640 &&
+            HAVE_Q_O_ROPE_AND_O_CAST && MODEL_TYPE == ModelType::V41 &&
+            ((EXTRA_MODEL_TYPE == ModelType::V41_FP4 && HAVE_ATTN_SINK && HAVE_Q_NORM) ||
+             (EXTRA_MODEL_TYPE == ModelType::V41 && !HAVE_ATTN_SINK && !HAVE_Q_NORM));
         auto clear_all_kv_bufs = [&]() __aicore__ {
             #pragma unroll 1
             for (uint32_t i = 0; i < NUM_UB_KV_BUFS; ++i) {
                 get_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + i, false);
-                clear_kv_buf_vf(ub_buf, i);
+                clear_kv_buf_vf<MODEL_TYPE>(ub_buf, i);
+                if constexpr (WAVE2_C3C_EAGER_CLEAR && HAVE_FP4) {
+                    clear_kv_buf_vf<ModelType::V41_FP4>(ub_buf, i);
+                }
                 rls_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + i, false);
             }
         };
@@ -1397,10 +1444,32 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             if (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) != 0)
                 return;
 
-            asc_dcci_entire_ub();
-
             uint32_t topk_length = IS_DECODE && is_extra_kv ? args.extra_topk_length : args.topk_length;
             uint32_t valid_len = topk_length - partial_kv_block_idx * B_TOPK;
+#if FLASH_MLA_OPT_LOCAL_DCCI
+            static constexpr bool WAVE2_C3A_GLOBAL_DCCI = IS_DECODE && H_Q == 64 && INDEX_BLOCK_SIZE == 640 &&
+                HAVE_Q_O_ROPE_AND_O_CAST && MODEL_TYPE == ModelType::V41 &&
+                ((EXTRA_MODEL_TYPE == ModelType::V41_FP4 && HAVE_ATTN_SINK && HAVE_Q_NORM) ||
+                 (EXTRA_MODEL_TYPE == ModelType::V41 && !HAVE_ATTN_SINK && !HAVE_Q_NORM));
+            if constexpr (IS_DECODE && !WAVE2_C3A_GLOBAL_DCCI) {
+                // For short segments (<= 128 indices, e.g. SWA topk=128), only invalidate the 16 cache lines (2 x 512 B)
+                // actually written for scalar gather2 reads instead of flushing the entire 256 KiB UB scalar DCache.
+                if (valid_len <= 2u * NUM_UINT32_IN_VEC) {
+                    static constexpr uint32_t NUM_LINES_128 = (NUM_UINT32_IN_VEC * sizeof(int64_t)) / 64u; // 8 lines
+                    #pragma unroll
+                    for (uint32_t cl = 0; cl < NUM_LINES_128; ++cl) {
+                        asc_ub_dcci_single(ub_buf.global_kv_ptr_offset + cl * (64u / sizeof(int64_t)));
+                        asc_ub_dcci_single(ub_buf.src_stride_in_gather2 + cl * (64u / sizeof(int64_t)));
+                    }
+                } else {
+                    asc_dcci_entire_ub();
+                }
+            } else {
+                asc_dcci_entire_ub();
+            }
+#else
+            asc_dcci_entire_ub();
+#endif
             get_buf(PIPE_V, VectorCoreBufIDs::RAW_INDICES, false);
             get_buf(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES, false);
             if constexpr (IS_DECODE) {
@@ -1412,12 +1481,13 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                         is_extra_kv ? params.stride_extra_kv_block : params.stride_kv_block,
                         valid_len,
                         is_extra_kv ? params.extra_page_block_size : params.page_block_size,
-                        is_extra_kv ? aux_params.extra_page_block_size_fast_div_mod : aux_params.page_block_size_fast_div_mod
+                        is_extra_kv ? aux_params.extra_page_block_size_fast_div_mod : aux_params.page_block_size_fast_div_mod,
+                        is_extra_kv ? aux_params.extra_page_block_size_log2 : aux_params.page_block_size_log2
                     );
                 });
             } else {
                 process_kv_index_vf<MODEL_TYPE>(
-                    ub_buf, cur_index_buf_for_run_process_index, params.s_kv, 0, valid_len, 0, aux_params.page_block_size_fast_div_mod);
+                    ub_buf, cur_index_buf_for_run_process_index, params.s_kv, 0, valid_len, 0, aux_params.page_block_size_fast_div_mod, 0u);
             }
             rls_buf(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES, false);
             rls_buf(PIPE_V, VectorCoreBufIDs::RAW_INDICES, false);
@@ -1434,8 +1504,19 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 uint32_t token_position = params.token_positions[args.batch_or_s_q_idx];
                 uint32_t rope_buf_idx = cur_run_fetch_rope_cos_sin_buf_idx;
                 plus_one_and_mod<NUM_ROPE_COS_SIN_BUFS>(cur_run_fetch_rope_cos_sin_buf_idx);
+#if FLASH_MLA_OPT_FIX_DECODE_POS_PREFETCH
+                uint32_t total_q_for_preload;
+                if constexpr (IS_DECODE) {
+                    total_q_for_preload = (uint32_t)params.b;
+                } else {
+                    total_q_for_preload = (uint32_t)params.s_q;
+                }
+                if (args.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP < total_q_for_preload)
+                    asc_datacache_preload((__gm__ uint64_t *)(params.token_positions + args.batch_or_s_q_idx), Q_TOKENS_PER_JOB_STEP * sizeof(int32_t));
+#else
                 if (args.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP < params.s_q)
                     asc_datacache_preload((__gm__ uint64_t *)(params.token_positions + args.batch_or_s_q_idx), Q_TOKENS_PER_JOB_STEP * sizeof(int32_t));
+#endif
 
                 wait_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + rope_buf_idx));
                 asc_copy_gm2ub(
@@ -1448,6 +1529,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         };
 
         uint32_t cur_run_issue_kv_gather_kv_buf_idx = 0u;   // Self-incremental
+        [[maybe_unused]] uint32_t kv_buf_fp8_init_mask = 0u;
+        [[maybe_unused]] uint32_t kv_buf_fp4_init_mask = 0u;
         auto run_issue_kv_gather = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             // Gather two complete tokens (raw + scales for decode) with one MTE2 instruction.
             bool is_extra_kv = kv_block_idx >= args.num_orig_topk_blocks;
@@ -1456,11 +1539,57 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
 
             uint32_t kv_buf_idx = cur_run_issue_kv_gather_kv_buf_idx;
             plus_one_and_mod<NUM_UB_KV_BUFS>(cur_run_issue_kv_gather_kv_buf_idx);
-            get_buf(PIPE_MTE2, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
 
             __ubuf__ int64_t* cur_ub_global_kv_ptr_offset = ub_buf.global_kv_ptr_offset + (kv_block_idx_in_group*B_TOPK + subblock_idx*B_TOPK_PER_V)/2;
             __ubuf__ int64_t* cur_ub_src_stride_in_gather2_ptr = ub_buf.src_stride_in_gather2 + (kv_block_idx_in_group*B_TOPK + subblock_idx*B_TOPK_PER_V)/2;
             get_buf(PIPE_S, VectorCoreBufIDs::PROCESSED_INDICES, false);
+
+#if FLASH_MLA_OPT_LAZY_CLEAR_KV
+            // Lazy clear-on-invalid-pair: a UB KV slot only needs zeroing before its first use if any pair is skipped (n_burst == 0).
+            // Once all 32 rows are overwritten by valid finite tokens (or cleared to zero), the slot remains finite forever.
+            // Lock order is strictly acyclic: PROCESSED_INDICES (PIPE_S, already released by run_process_index) -> optional PIPE_V clear -> PIPE_MTE2 gather.
+            if constexpr (!WAVE2_C3C_EAGER_CLEAR) {
+            if constexpr (IS_DECODE) {
+                dispatch_cache_format(is_extra_kv, [&]<ModelType CACHE_MODEL_TYPE>() __aicore__ {
+                    using F = KVCacheFormat<CACHE_MODEL_TYPE>;
+                    uint32_t& init_mask = F::IS_FP4 ? kv_buf_fp4_init_mask : kv_buf_fp8_init_mask;
+                    if (__builtin_expect((init_mask & (1u << kv_buf_idx)) == 0u, 0)) {
+                        bool has_invalid_pair = false;
+                        #pragma unroll
+                        for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
+                            if ((uint64_t)cur_ub_global_kv_ptr_offset[i] == 0xFFFFFFFFFFFFFFFFul) {
+                                has_invalid_pair = true;
+                            }
+                        }
+                        if (has_invalid_pair) {
+                            get_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+                            clear_kv_buf_vf<CACHE_MODEL_TYPE>(ub_buf, kv_buf_idx);
+                            rls_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+                        }
+                        init_mask |= (1u << kv_buf_idx);
+                    }
+                });
+            } else {
+                if (__builtin_expect((kv_buf_fp8_init_mask & (1u << kv_buf_idx)) == 0u, 0)) {
+                    uint64_t invalid_global_kv_ptr_offset = (uint64_t)params.s_kv * D_QK * sizeof(bf16);
+                    bool has_invalid_pair = false;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
+                        if ((uint64_t)cur_ub_global_kv_ptr_offset[i] == invalid_global_kv_ptr_offset) {
+                            has_invalid_pair = true;
+                        }
+                    }
+                    if (has_invalid_pair) {
+                        get_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+                        clear_kv_buf_vf<MODEL_TYPE>(ub_buf, kv_buf_idx);
+                        rls_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+                    }
+                    kv_buf_fp8_init_mask |= (1u << kv_buf_idx);
+                }
+            }
+            }
+#endif
+            get_buf(PIPE_MTE2, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
 
             if constexpr (IS_DECODE) {
                 dispatch_cache_format(is_extra_kv, [&]<ModelType CACHE_MODEL_TYPE>() __aicore__ {
@@ -1470,14 +1599,26 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     if constexpr (F::IS_FP4) dst = ub_buf.gathered_kv_fp4[kv_buf_idx][0];
                     else dst = (__ubuf__ uint8_t*)ub_buf.gathered_kv[kv_buf_idx][0];
                     __gm__ uint8_t* kv_base = (__gm__ uint8_t*)(is_extra_kv ? params.extra_kv : params.kv);
+#if FLASH_MLA_OPT_L2_CACHE_HINTS
+                    // In speculative decode (e.g. 16 x 6 = 96 tokens), 6 adjacent AI cores concurrently read shared prefix KV
+                    // (~2-11 MiB << 128 MiB L2). Keep KV in L2 via NORMAL_LAST_VICTIM even when NUM_HEAD_SPLITS == 1 (h_q == 64).
+                    static constexpr bool WAVE2_C1A_FP4 = IS_DECODE && H_Q == 64 && INDEX_BLOCK_SIZE == 640 &&
+                        HAVE_Q_O_ROPE_AND_O_CAST && MODEL_TYPE == ModelType::V41 &&
+                        EXTRA_MODEL_TYPE == ModelType::V41_FP4 && HAVE_ATTN_SINK && HAVE_Q_NORM && F::IS_FP4;
+                    static constexpr asc_load_l2_cache_mode kKvLoadL2Mode =
+                        WAVE2_C1A_FP4 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+#else
+                    static constexpr asc_load_l2_cache_mode kKvLoadL2Mode =
+                        NUM_HEAD_SPLITS > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                            : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+#endif
                     #pragma unroll
                     for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
                         uint64_t offset = cur_ub_global_kv_ptr_offset[i];
                         uint32_t n_burst = offset != 0xFFFFFFFFFFFFFFFFul ? 2 : 0;
                         asc_copy_gm2ub_align(dst, kv_base + offset, n_burst,
                             F::BYTES_PER_TOKEN, 0, 0, false,
-                            NUM_HEAD_SPLITS > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                               : asc_load_l2_cache_mode::NOTALLOC_KEEP, // When use the decoding kernel to perform prefill-like work, adjusting this may have benefit
+                            kKvLoadL2Mode,
                             cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
                         dst += 2 * UB_TOKEN_BYTES;
                     }
@@ -1832,7 +1973,16 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                             (__ubuf__ uint8_t*)(ub_buf.output_accum[0]),
                             num_this_subblock_valid_heads,
                             OUTPUT_FRAG_D_VO,
+#if FLASH_MLA_OPT_L2_CACHE_HINTS
+                            (IS_DECODE && H_Q == 64 && INDEX_BLOCK_SIZE == 640 && HAVE_Q_O_ROPE_AND_O_CAST &&
+                             MODEL_TYPE == ModelType::V41 &&
+                             ((EXTRA_MODEL_TYPE == ModelType::V41_FP4 && HAVE_ATTN_SINK && HAVE_Q_NORM) ||
+                              (EXTRA_MODEL_TYPE == ModelType::V41 && !HAVE_ATTN_SINK && !HAVE_Q_NORM)))
+                                ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
+                                : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#else
                             asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+#endif
                             D_VO,
                             OUTPUT_FRAG_D_VO
                         );
@@ -1937,7 +2087,10 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 }
 
             ACTIVATE(7, run_fetch_rope_cos_and_sin);
-            if constexpr (!IS_DECODE) {
+            // Only move the raw index DMA. The previous group has already queued its VF release.
+            static constexpr bool EARLY_DECODE_INDEX = IS_DECODE && H_Q == 64 && HAVE_Q_O_ROPE_AND_O_CAST &&
+                EXTRA_MODEL_TYPE == ModelType::V41_FP4;
+            if constexpr (!IS_DECODE || EARLY_DECODE_INDEX) {
                 ACTIVATE(7, run_issue_index_fetch);
             }
             ACTIVATE(5, run_kv_nd2nz_and_push_to_cube);
@@ -1960,11 +2113,27 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             }
             ACTIVATE(2, run_scale_o);
             ACTIVATE(2, run_o_copy_out);
-            ACTIVATE(4, run_q_rope);
+            constexpr bool EARLY_FIRST_JOB_Q_ROPE = IS_DECODE && H_Q == 64 && HAVE_Q_O_ROPE_AND_O_CAST &&
+                EXTRA_MODEL_TYPE == ModelType::V41_FP4;
+            if constexpr (EARLY_FIRST_JOB_Q_ROPE) {
+                // Job 0 has no prior SV/scale_o dependency, so launch its Q RoPE at offset 6
+                // (tick t=1, after cos/sin fetch and KV(0,0) gather at t=0, before KV(0,0) nd2nz at t=2).
+                // Subsequent jobs (job_idx > 0) stay at offset 4 strictly after run_scale_o and
+                // run_o_copy_out. run_q_norm stays at offset 4 for all jobs because q_frag[1,0]
+                // depend on AIC completing QK(0,0) after receiving KV(0,0).
+                const SystolicArrayItem& item6 = GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(6);
+                const SystolicArrayItem& item4 = GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(4);
+                bool run_first_job_early = item6.kv_block_idx == 0u && item6.args.job_idx == 0u;
+                if (run_first_job_early || (item4.kv_block_idx == 0u && item4.args.job_idx != 0u)) {
+                    run_q_rope(run_first_job_early ? item6.args : item4.args, 0u);
+                }
+            } else {
+                ACTIVATE(4, run_q_rope);
+            }
             ACTIVATE(4, run_q_norm);
             ACTIVATE(3, run_get_final_lse_and_denorm);
 
-            if constexpr (IS_DECODE) {
+            if constexpr (IS_DECODE && !EARLY_DECODE_INDEX) {
                 ACTIVATE(7, run_issue_index_fetch);
             }
             ACTIVATE(7, run_process_index);
@@ -1972,7 +2141,17 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             // If we've just launched `run_process_index`, then we launch `issue_kv_gather` after `set_is_rescale_triggered_flag` because
             //  1) `run_process_index` is using VF, issuing `set_is_rescale_triggered_flag` now won't cause VF to be idle
             //  2) `run_issue_kv_gather` must wait for `run_process_index`. If we launch `set_is_rescale_triggered_flag` after `issue_kv_gather`, the scalar core must wait for `process_index` to complete which cause cube core to be idle
+#if FLASH_MLA_OPT_FIX_EXTRA_KV_SCHED
+            const SystolicArrayItem& item7 = GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(7);
+            bool issue_kv_gather_later = false;
+            if (item7.kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX) {
+                bool is_extra7 = IS_DECODE && item7.kv_block_idx >= item7.args.num_orig_topk_blocks;
+                uint32_t partial_kv_block_idx7 = is_extra7 ? (item7.kv_block_idx - item7.args.num_orig_topk_blocks) : item7.kv_block_idx;
+                issue_kv_gather_later = (partial_kv_block_idx7 % (INDEX_BLOCK_SIZE / B_TOPK)) == 0u;
+            }
+#else
             bool issue_kv_gather_later = GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(7).kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX && GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(7).kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) == 0;
+#endif
             if (issue_kv_gather_later) {
                 ACTIVATE(3, run_set_is_rescale_triggered_flag);
             }
@@ -1988,10 +2167,16 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
 
         OuterLoopArgs cur_job = get_first_job();
 
+#if !FLASH_MLA_OPT_LAZY_CLEAR_KV
         // Clear the K/V gather buffers: gathers that are skipped (both indices of a pair
         // invalid) must leave zeros behind, otherwise the SV MMA may compute 0 * stale
         // (possibly NaN/Inf) values, which poison the O accumulator
         clear_all_kv_bufs();
+#else
+        if constexpr (WAVE2_C3C_EAGER_CLEAR) {
+            clear_all_kv_bufs();
+        }
+#endif
 
         bool is_draining = false;
         // We fuse the main loop and the draining loop together to reduce code size and avoid icache miss
@@ -2029,6 +2214,61 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             } else {
                 total_q = (uint32_t)params.s_q;
             }
+#if FLASH_MLA_OPT_SF_TRANSPOSE_2D
+            // Parallelize SF transpose across both q-tiles and head-groups when q-tiles alone underutilize AIVs
+            // (e.g. Decode-96 h_q=64: 6 q-tiles x 8 head-groups = 48 active AIVs in 1 wave instead of 6 AIVs).
+            // Keeping h_tile a multiple of 8 guarantees 32B alignment for both scratchpad reads (h_start*4 B) and out_sf writes.
+            uint32_t active_ctas = min(total_q * NUM_HEAD_SPLITS, (uint32_t)params.num_sm);
+            uint32_t active_aivs = active_ctas * NUM_VEC_CORE_PER_AI_CORE;
+            uint32_t num_q_tiles = (total_q + NUM_Q_TOKENS_PER_SF_TRANSPOSE - 1u) / NUM_Q_TOKENS_PER_SF_TRANSPOSE;
+            uint32_t head_splits_shift = 0u;
+            if (num_q_tiles < active_aivs) {
+                static constexpr uint32_t MAX_HEAD_SPLITS = H_Q / 8u;   // 8 for H_Q=64, 16 for H_Q=128
+                uint32_t desired = active_aivs / num_q_tiles;
+                while (((1u << (head_splits_shift + 1u)) <= desired) && ((1u << (head_splits_shift + 1u)) <= MAX_HEAD_SPLITS)) {
+                    head_splits_shift += 1u;
+                }
+            }
+            uint32_t head_splits = 1u << head_splits_shift;
+            uint32_t head_splits_mask = head_splits - 1u;
+            uint32_t h_tile = H_Q >> head_splits_shift;
+            uint32_t total_tasks = num_q_tiles << head_splits_shift;
+            uint32_t my_aiv_id = (uint32_t)get_block_idx() * NUM_VEC_CORE_PER_AI_CORE + (uint32_t)get_subblockid();
+
+            #pragma unroll 1
+            for (uint32_t task_idx = my_aiv_id; task_idx < total_tasks; task_idx += active_aivs) {
+                uint32_t q_tile_idx = task_idx >> head_splits_shift;
+                uint32_t h_split_idx = task_idx & head_splits_mask;
+                uint32_t s_q_idx = q_tile_idx * NUM_Q_TOKENS_PER_SF_TRANSPOSE;
+                uint32_t h_start = h_split_idx * h_tile;
+                uint32_t num_tokens = min(NUM_Q_TOKENS_PER_SF_TRANSPOSE, total_q - s_q_idx);
+
+                uint32_t cur_buf_idx = nxt_buf_idx;
+                plus_one_and_mod<NUM_SF_TRANSPOSE_BUFS>(nxt_buf_idx);
+
+                get_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
+                asc_ndim_copy_gm2ub(
+                    (__ubuf__ uint16_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
+                    (__gm__ uint16_t*)(params.out_sf_scratchpad + (uint64_t)s_q_idx * (H_Q * NUM_SCALES_PER_TOKEN) + (uint64_t)h_start * 4u),
+                    2, h_tile, NUM_SCALES_PER_TOKEN / 4, num_tokens, 1,
+                    0, 0, true, asc_load_l2_cache_mode::NOTALLOC_CLEAN
+                );
+                rls_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
+
+                get_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
+                asc_copy_ub2gm_align(
+                    (__gm__ uint8_t*)(params.out_sf)
+                        + ((uint64_t)h_start * (NUM_SCALES_PER_TOKEN / 2u) * (uint64_t)params.stride_out_sf_head_dim + (uint64_t)s_q_idx) * sizeof(uint16_t),
+                    (__ubuf__ uint8_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
+                    h_tile * NUM_SCALES_PER_TOKEN / 4 * 2,
+                    num_tokens * sizeof(uint16_t),
+                    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                    params.stride_out_sf_head_dim * sizeof(uint16_t),
+                    NUM_Q_TOKENS_PER_SF_TRANSPOSE * sizeof(uint16_t)
+                );
+                rls_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
+            }
+#else
             #pragma unroll 1
             for (uint32_t s_q_idx = (get_block_idx()*2 + get_subblockid()) * NUM_Q_TOKENS_PER_SF_TRANSPOSE; s_q_idx < total_q; s_q_idx += params.num_sm * NUM_VEC_CORE_PER_AI_CORE * NUM_Q_TOKENS_PER_SF_TRANSPOSE) {
                 uint32_t num_tokens = min(NUM_Q_TOKENS_PER_SF_TRANSPOSE, total_q - s_q_idx);
@@ -2057,6 +2297,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 );
                 rls_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
             }
+#endif
         }
     } else {
         // CUBE Core
@@ -2153,6 +2394,31 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 static_assert(NUM_UB_Q_FRAG_BUFS == 2);
                 send_one_q_frag_to_ub(NUM_Q_FRAGS-2);   // And then, send the second last tile. This won't block MTE1 since we have two q frag bufs on UB
             }
+            static constexpr bool EARLY_Q0 = IS_DECODE && H_Q == 64 && HAVE_Q_O_ROPE_AND_O_CAST &&
+                EXTRA_MODEL_TYPE == ModelType::V41_FP4;
+            static_assert(!EARLY_Q0 || L12L0_TILE_SIZE <= D_NOPE);
+            auto load_q_tile = [&](uint32_t tile_idx, uint32_t q_l0a_buf_idx) __aicore__ {
+                get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                asc_copy_l12l0a(
+                    l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE),
+                    l1_q_buf_lo + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
+                    0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
+                    MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
+                    MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
+                );
+                asc_copy_l12l0a(
+                    l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE) + MMA_M_PER_V * FRACTAL_W,
+                    l1_q_buf_hi + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
+                    0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
+                    MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
+                    MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
+                );
+                rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+            };
+            // Q columns 0..127 are ready before KV. Advance the ring only in the loop.
+            if constexpr (EARLY_Q0) {
+                load_q_tile(0, cur_qk_gemm_l0a_buf_idx);
+            }
             #pragma unroll
             for (uint32_t tile_idx = 0; tile_idx < D_QK / L12L0_TILE_SIZE; ++tile_idx) {
                 bool is_last_tile = tile_idx+1 == D_QK / L12L0_TILE_SIZE;
@@ -2179,28 +2445,15 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 );
                 rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
 
-                // Load Q to L0B
+                // Load Q to L0A
                 uint32_t q_l0a_buf_idx = cur_qk_gemm_l0a_buf_idx;
                 plus_one_and_mod<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
                 if (HAVE_Q_O_ROPE_AND_O_CAST && is_first_block && is_last_tile) {
                     cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_Q_ROPE_FRAG_FULL);  // Wait for VECTOR core's RoPE result
                 }
-                get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
-                asc_copy_l12l0a(
-                    l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE),
-                    l1_q_buf_lo + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
-                    0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
-                    MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
-                    MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
-                );
-                asc_copy_l12l0a(
-                    l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE) + MMA_M_PER_V * FRACTAL_W,
-                    l1_q_buf_hi + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
-                    0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
-                    MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
-                    MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
-                );
-                rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                if (!EARLY_Q0 || tile_idx != 0) {
+                    load_q_tile(tile_idx, q_l0a_buf_idx);
+                }
 
                 if (is_last_tile && kv_block_idx+1 == args.num_topk_blocks) {
                     set_flag(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+q_l1_buf_idx));
@@ -2310,6 +2563,89 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             __ca__ bf16* s_l0a_buf_ptr = l0a_buf + s_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE);
             bool should_trigger_o_copy_out_before_mma;  // Will be postponed until we've issued copy for KV[0] and S, since it relies on SS_BUFFER_FULL_V2C and blocks scalar core
             
+            static constexpr bool WAVE2_C3B_POSTPONE_SS = IS_DECODE && H_Q == 64 && INDEX_BLOCK_SIZE == 640 &&
+                HAVE_Q_O_ROPE_AND_O_CAST && MODEL_TYPE == ModelType::V41 &&
+                ((EXTRA_MODEL_TYPE == ModelType::V41_FP4 && HAVE_ATTN_SINK && HAVE_Q_NORM) ||
+                 (EXTRA_MODEL_TYPE == ModelType::V41 && !HAVE_ATTN_SINK && !HAVE_Q_NORM));
+            static_assert(!WAVE2_C3B_POSTPONE_SS || (D_QK / L12L0_TILE_SIZE == 4 && B_TOPK * D_QK * sizeof(bf16) <= 65536));
+            if constexpr (WAVE2_C3B_POSTPONE_SS) {
+                // Phase 1: Issue V[0], S, and V[1..3] asynchronously on PIPE_MTE1 before PIPE_S waits on SS_BUFFER_FULL_V2C.
+                // All 4 L0B slots are already free from the preceding QK GEMM; releasing L1_KV_BUF_EMPTY earlier unblocks AIV.
+                #pragma unroll
+                for (uint32_t tile_idx = 0; tile_idx < D_QK / L12L0_TILE_SIZE; ++tile_idx) {
+                    uint32_t kv_l0b_buf_idx = tile_idx;
+                    bool is_last_tile = tile_idx + 1 == D_QK / L12L0_TILE_SIZE;
+                    get_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                    asc_copy_l12l0b_transpose(
+                        l0b_buf + kv_l0b_buf_idx * (B_TOPK * L12L0_TILE_SIZE),
+                        l1_gathered_kv_buf_lo + kv_l1_buf_idx*(B_TOPK_PER_V*D_QK),
+                        0, tile_idx*(L12L0_TILE_SIZE/FRACTAL_W),
+                        B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
+                        B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_H
+                    );
+                    asc_copy_l12l0b_transpose(
+                        l0b_buf + kv_l0b_buf_idx * (B_TOPK * L12L0_TILE_SIZE) + B_TOPK_PER_V * L12L0_TILE_SIZE,
+                        l1_gathered_kv_buf_hi + kv_l1_buf_idx*(B_TOPK_PER_V*D_QK),
+                        0, tile_idx*(L12L0_TILE_SIZE/FRACTAL_W),
+                        B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
+                        B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_H
+                    );
+                    rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                    if (is_last_tile) {
+                        cross_core_set_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_KV_BUF_EMPTY+kv_l1_buf_idx);
+                    }
+                    if (tile_idx == 0) {
+                        cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_S_FULL);
+                        plus_one_and_mod<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
+                        get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+                        asc_copy_l12l0a(
+                            s_l0a_buf_ptr,
+                            l1_s_buf,
+                            0, 0,
+                            MMA_M / FRACTAL_H, B_TOPK / FRACTAL_W,
+                            MMA_M / FRACTAL_H, MMA_M / FRACTAL_H
+                        );
+                        rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+                        cross_core_set_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_S_EMPTY);
+                    }
+                }
+
+                // Phase 2: Scalar wait on SS_BUFFER_FULL_V2C and optional L0C drain (overlapped with MTE1 V[0..3]/S transfers).
+                if (kv_block_idx > 0) {
+                    auto ssbuf_ptr = ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8];
+                    cross_core_wait_flag_2aiv<PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
+                    cross_core_set_flag_2aiv<PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_C2V);
+                    uint64_t is_rescale_triggered = *(volatile __ssbuf__ uint64_t*)ssbuf_ptr;
+                    should_trigger_o_copy_out_before_mma = is_rescale_triggered > 0;
+                    if (should_trigger_o_copy_out_before_mma) {
+                        trigger_o_copy_out.template operator()<false>();
+                        cur_sv_gemm_o_copy_out_cnt += 1;
+                    }
+                } else {
+                    should_trigger_o_copy_out_before_mma = false;
+                    cur_sv_gemm_o_copy_out_cnt = 0;
+                }
+
+                // Phase 3: Acquire S on PIPE_M after optional L0C drain and issue all 4 SV MMAs.
+                get_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+                uint32_t unit_flag = is_last_block ? 3 : (kv_block_idx == 0 ? 2 : 0);
+                bool drop_last = kv_block_idx == 0 || should_trigger_o_copy_out_before_mma;
+                #pragma unroll
+                for (uint32_t tile_idx = 0; tile_idx < D_QK / L12L0_TILE_SIZE; ++tile_idx) {
+                    uint32_t kv_l0b_buf_idx = tile_idx;
+                    get_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                    asc_mmad(
+                        l0c_out_buf + tile_idx * (MMA_M * L12L0_TILE_SIZE),
+                        s_l0a_buf_ptr,
+                        l0b_buf + kv_l0b_buf_idx * (B_TOPK * L12L0_TILE_SIZE),
+                        MMA_M, B_TOPK, L12L0_TILE_SIZE,
+                        unit_flag,
+                        true, false,
+                        drop_last
+                    );
+                    rls_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                }
+            } else
             #pragma unroll
             for (uint32_t tile_idx = 0; tile_idx < D_QK / L12L0_TILE_SIZE; ++tile_idx) {
                 // Load V to L0B
@@ -2442,9 +2778,15 @@ void Kernel<CONFIG>::run(const Params& params) {
     if constexpr (IS_DECODE) {
         KU_ASSERT_NPU(params.page_block_size > 1, "page_block_size must > 1");
         aux_params.page_block_size_fast_div_mod = FastDivMod(params.page_block_size);
+        if ((params.page_block_size & (params.page_block_size - 1)) == 0) {
+            aux_params.page_block_size_log2 = (uint32_t)__builtin_ctz((uint32_t)params.page_block_size);
+        }
         if (params.extra_page_block_size > 0) {
             KU_ASSERT_NPU(params.extra_page_block_size > 1, "extra_page_block_size must > 1");
             aux_params.extra_page_block_size_fast_div_mod = FastDivMod(params.extra_page_block_size);
+            if ((params.extra_page_block_size & (params.extra_page_block_size - 1)) == 0) {
+                aux_params.extra_page_block_size_log2 = (uint32_t)__builtin_ctz((uint32_t)params.extra_page_block_size);
+            }
             KU_ASSERT_NPU(params.extra_topk % B_TOPK == 0, "extra_topk must be a multiple of B_TOPK (%d)", B_TOPK);
         }
     }
